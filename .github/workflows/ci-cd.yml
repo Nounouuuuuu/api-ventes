@@ -1,0 +1,140 @@
+# Pipeline CI/CD complet : CI → image Docker → déploiement en test → approbation → production
+name: CI-CD
+
+# ---------- 1. DÉCLENCHEMENT ----------
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # =================== CI ===================
+  ci:
+    name: CI - qualité, tests, sécurité
+    runs-on: ubuntu-latest
+    steps:
+      - name: 2. Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 3. Installer les dépendances
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: 4. Qualité du code (flake8)
+        run: flake8 app tests
+
+      - name: 5. Tests unitaires (pytest)
+        run: pytest -v
+
+      - name: 6a. Sécurité - dépendances vulnérables (pip-audit)
+        run: pip-audit -r requirements.txt
+
+      - name: 6b. Sécurité - secrets dans le code (gitleaks)
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --no-git --verbose
+
+  # ============ 7-8. IMAGE DOCKER ============
+  build:
+    name: Construire et publier l'image
+    needs: ci
+    if: github.event_name == 'push'       # pas pour les pull requests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write                     # pour publier dans GitHub Container Registry
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Nom de l'image (en minuscules)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Connexion au registre GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 7-8. Construire et pousser l'image (tag = identifiant du commit)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+
+  # ============ 9-10. DÉPLOIEMENT EN TEST ============
+  deploy-test:
+    name: Déployer en TEST
+    needs: build
+    runs-on: ubuntu-latest
+    environment: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Créer un cluster Kubernetes de test (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kind-test
+
+      - name: Récupérer l'image publiée et la charger dans le cluster
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker pull $IMAGE:${{ github.sha }}
+          kind load docker-image $IMAGE:${{ github.sha }} --name kind-test
+
+      - name: 9. Déployer dans Kubernetes
+        run: |
+          kubectl apply -f k8s/
+          kubectl set image deployment/api-ventes api=$IMAGE:${{ github.sha }}
+          kubectl rollout status deployment/api-ventes --timeout=120s
+
+      - name: 10. Test de fumée
+        run: |
+          kubectl port-forward service/api-ventes 8080:80 &
+          sleep 5
+          curl -f http://localhost:8080/health
+          curl -f http://localhost:8080/ventes/total
+
+  # ============ 11-13. PRODUCTION (simulée) ============
+  deploy-prod:
+    name: Déployer en PRODUCTION
+    needs: deploy-test
+    runs-on: ubuntu-latest
+    environment: production               # 11. approbation configurée dans GitHub
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Créer un cluster Kubernetes "production" (simulation avec kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kind-prod
+
+      - name: Récupérer l'image et la charger dans le cluster
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker pull $IMAGE:${{ github.sha }}
+          kind load docker-image $IMAGE:${{ github.sha }} --name kind-prod
+
+      - name: 12. Déployer en production (rolling update)
+        run: |
+          kubectl apply -f k8s/
+          kubectl set image deployment/api-ventes api=$IMAGE:${{ github.sha }}
+          kubectl rollout status deployment/api-ventes --timeout=180s
+
+      - name: 13. Vérifier, sinon revenir en arrière
+        run: |
+          kubectl port-forward service/api-ventes 8080:80 &
+          sleep 5
+          if ! curl -f http://localhost:8080/health; then
+            echo "Échec du test de santé : retour à la version précédente"
+            kubectl rollout undo deployment/api-ventes
+            exit 1
+          fi

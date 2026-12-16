@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-ventes
+  labels:
+    app: api-ventes
+spec:
+  replicas: 2                        # 2 pods pour la haute disponibilité
+  strategy:
+    type: RollingUpdate              # mise à jour progressive, sans interruption
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: api-ventes
+  template:
+    metadata:
+      labels:
+        app: api-ventes
+    spec:
+      containers:
+        - name: api
+          image: api-ventes:local      # remplacée par le pipeline avec la bonne version
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:                  # ressources réservées
+              cpu: 100m
+              memory: 128Mi
+            limits:                    # maximum autorisé
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:              # prêt à recevoir du trafic ?
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:               # toujours vivant ? sinon Kubernetes le redémarre
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
