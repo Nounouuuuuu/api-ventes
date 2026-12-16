@@ -38,3 +38,12 @@ def total_ventes(region: str | None = None):
     if region is not None and not ventes:
         raise HTTPException(status_code=404, detail="Région inconnue")
     return {"region": region or "toutes", "total": calculer_total([v["montant"] for v in ventes])}
+
+
+@app.get("/ventes/par-region")
+def total_par_region():
+    """Total des ventes par région (comme un GROUP BY en SQL)."""
+    totaux: dict[str, float] = {}
+    for vente in VENTES:
+        totaux[vente["region"]] = totaux.get(vente["region"], 0) + vente["montant"]
+    return {region: round(total, 2) for region, total in totaux.items()}

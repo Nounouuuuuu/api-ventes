@@ -34,3 +34,9 @@ def test_total_toutes_regions():
 def test_total_region_inconnue():
     reponse = client.get("/ventes/total", params={"region": "Paris"})
     assert reponse.status_code == 404
+
+
+def test_total_par_region():
+    reponse = client.get("/ventes/par-region")
+    assert reponse.status_code == 200
+    assert reponse.json() == {"Montreal": 1650.0, "Quebec": 800.0, "Laval": 300.0}
